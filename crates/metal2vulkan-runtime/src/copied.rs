@@ -135,6 +135,17 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+static COPIED_COPY_IN_US: AtomicU64 = AtomicU64::new(0);
+static COPIED_MERGE_BACK_US: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically drains `(copy_in_us, merge_back_us)` accumulated across all copied host buffers.
+pub fn take_copied_perf_us() -> (u64, u64) {
+    (
+        COPIED_COPY_IN_US.swap(0, Ordering::Relaxed),
+        COPIED_MERGE_BACK_US.swap(0, Ordering::Relaxed),
+    )
+}
+
 /// A device's live copied host buffers, compared at each commit and each batch's completion.
 #[derive(Default)]
 pub(crate) struct CopiedBuffers {
@@ -564,12 +575,14 @@ impl CopiedBuffers {
             }
         }
         static COPY_IN_CALLS: AtomicU64 = AtomicU64::new(0);
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        COPIED_COPY_IN_US.fetch_add(elapsed_us, Ordering::Relaxed);
         let call_n = COPY_IN_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
         if call_n == 1 || call_n % 100 == 0 {
             eprintln!(
                 "[PERF-COPIED] copy_in #{}: {:.2}ms | checked={} ({:.2} MiB) unused={} moved={}B all={}",
                 call_n,
-                t0.elapsed().as_secs_f64() * 1000.0,
+                (elapsed_us as f64) / 1000.0,
                 checked_entries,
                 (checked_bytes as f64) / (1024.0 * 1024.0),
                 unused,
@@ -642,12 +655,14 @@ impl CopiedBuffers {
             }
         }
         static MERGE_CALLS: AtomicU64 = AtomicU64::new(0);
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        COPIED_MERGE_BACK_US.fetch_add(elapsed_us, Ordering::Relaxed);
         let call_n = MERGE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
         if call_n == 1 || call_n % 600 == 0 {
             eprintln!(
                 "[PERF-COPIED] merge_back #{}: {:.2}ms | compared={} ({:.2} MiB) skipped={} moved={}B all={}",
                 call_n,
-                t0.elapsed().as_secs_f64() * 1000.0,
+                (elapsed_us as f64) / 1000.0,
                 compared,
                 (compared_bytes as f64) / (1024.0 * 1024.0),
                 skipped,

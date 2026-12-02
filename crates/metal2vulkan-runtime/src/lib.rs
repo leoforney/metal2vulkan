@@ -30,6 +30,7 @@
 
 mod address;
 pub mod stage_trace;
+pub use copied::take_copied_perf_us;
 mod address_map;
 mod address_pool;
 mod allocations;

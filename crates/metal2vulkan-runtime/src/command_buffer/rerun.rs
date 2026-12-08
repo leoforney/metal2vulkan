@@ -97,6 +97,9 @@ impl RunArenas {
 
     /// Lend the arenas to the command buffer of `state`, or (`false`) take them back.
     fn lend(&self, state: &mut super::State, lent: bool) {
+        if !lent {
+            lock(&self.uploads).flush_fuchsia_cache();
+        }
         state.uploads.lend(lent.then(|| Arc::clone(&self.uploads)));
         state
             .descriptors

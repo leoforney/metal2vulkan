@@ -168,6 +168,7 @@ struct State {
     /// The threads alive, and those of them waiting for work.
     threads: usize,
     free: usize,
+    stopping: bool,
 }
 
 /// A piece waiting: its number, its rank, its work.
@@ -297,6 +298,13 @@ impl Default for Pool {
     }
 }
 
+impl Drop for Pool {
+    fn drop(&mut self) {
+        lock(&self.shared.state).stopping = true;
+        self.shared.wake.notify_all();
+    }
+}
+
 impl Pool {
     /// A pool whose threads take their turns from `budget`.
     pub(crate) fn within(budget: Arc<Budget>) -> Pool {
@@ -306,6 +314,7 @@ impl Pool {
                     work: VecDeque::new(),
                     threads: 0,
                     free: 0,
+                    stopping: false,
                 }),
                 wake: Condvar::new(),
                 budget,
@@ -507,14 +516,35 @@ fn serve(shared: &Arc<PoolQueue>) {
             state.free += 1;
             continue;
         }
-        let (next, waited) = shared
-            .wake
-            .wait_timeout(state, IDLE)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state = next;
-        if waited.timed_out() && state.work.is_empty() {
+        if state.stopping {
             state.free -= 1;
             break;
+        }
+        #[cfg(target_os = "fuchsia")]
+        {
+            // Keep pipeline compilation threads alive for the lifetime of the `Device` so
+            // `libvulkan_gfxstream` does not churn per-thread `VirtioGpuAddressSpaceStream`
+            // blobs every 5 seconds; `Pool::drop` sets `stopping` on device teardown.
+            state = shared
+                .wake
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.stopping && state.work.is_empty() {
+                state.free -= 1;
+                break;
+            }
+        }
+        #[cfg(not(target_os = "fuchsia"))]
+        {
+            let (next, waited) = shared
+                .wake
+                .wait_timeout(state, IDLE)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = next;
+            if (state.stopping || waited.timed_out()) && state.work.is_empty() {
+                state.free -= 1;
+                break;
+            }
         }
     }
 }

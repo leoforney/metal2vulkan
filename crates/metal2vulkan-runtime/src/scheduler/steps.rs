@@ -96,7 +96,10 @@ pub(super) fn post(shared: &Arc<SchedulerShared>, work: Work) -> bool {
 }
 
 /// A thread's loop (the module docs); `first` stays until the scheduler stops.
+/// On Fuchsia every step thread stays until the scheduler stops so `libvulkan_gfxstream`
+/// does not repeatedly tear down and recreate per-thread `HostConnection` blobs.
 fn record_steps(shared: &SchedulerShared, first: bool) {
+    let keep_alive = first || cfg!(target_os = "fuchsia");
     loop {
         let work = {
             let mut state = lock(&shared.steps.state);
@@ -106,13 +109,13 @@ fn record_steps(shared: &SchedulerShared, first: bool) {
                     break work;
                 }
                 let now = Instant::now();
-                if state.stopping || (!first && now >= idle_until) {
+                if state.stopping || (!keep_alive && now >= idle_until) {
                     state.threads -= 1;
                     return;
                 }
                 state.free += 1;
                 let posted = &shared.steps.posted;
-                state = match first {
+                state = match keep_alive {
                     true => posted.wait(state).unwrap_or_else(PoisonError::into_inner),
                     false => {
                         let waited = posted.wait_timeout(state, idle_until - now);

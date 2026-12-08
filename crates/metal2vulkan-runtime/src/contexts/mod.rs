@@ -470,13 +470,25 @@ fn run<I: Run>(shared: &Shared<I>, first: bool) {
             break;
         }
         state.parked += 1;
-        let (next, waited) = shared
-            .wake
-            .wait_timeout(state, IDLE)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state = next;
+        #[cfg(target_os = "fuchsia")]
+        let timed_out = {
+            state = shared
+                .wake
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            false
+        };
+        #[cfg(not(target_os = "fuchsia"))]
+        let timed_out = {
+            let (next, waited) = shared
+                .wake
+                .wait_timeout(state, IDLE)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = next;
+            waited.timed_out()
+        };
         state.parked -= 1;
-        if waited.timed_out() && !first && !state.lines.is_ready() && !state.stopping {
+        if timed_out && !first && !state.lines.is_ready() && !state.stopping {
             break;
         }
     }

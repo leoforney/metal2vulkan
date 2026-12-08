@@ -82,6 +82,10 @@ struct Chunk {
     buffer: Buffer,
     /// Bytes from the chunk's start that regions took.
     used: u64,
+    /// Lowest byte offset written by CPU since the last Fuchsia cache clean (`u64::MAX` if clean).
+    dirty_start: u64,
+    /// One past the highest byte offset written by CPU since the last Fuchsia cache clean.
+    dirty_end: u64,
     /// Whether every byte of it nothing wrote reads zero: it was made in fresh pages
     /// (`fresh_pages.rs`), so a region of it needs no zeros written past its data.
     zero_unwritten: bool,
@@ -109,6 +113,30 @@ impl Uploads {
     /// from this one again.
     pub(super) fn lend(&mut self, lent: Option<Arc<Mutex<Uploads>>>) {
         self.lent = lent;
+    }
+
+    /// Clean CPU cache lines for all bytes written into this arena's chunks since the last flush.
+    /// Called once before `vkQueueSubmit` (and when a lent arena finishes recording) instead of
+    /// issuing a `zx_cache_flush` (`dsb sy`) on every small `Uploads::place`.
+    pub(super) fn flush_fuchsia_cache(&mut self) {
+        for chunk in &mut self.chunks {
+            if chunk.dirty_start < chunk.dirty_end {
+                let Some(mapped) = chunk.buffer.contents() else {
+                    unreachable!("upload chunks are Shared buffers")
+                };
+                let start = chunk.dirty_start as usize;
+                let len = (chunk.dirty_end - chunk.dirty_start) as usize;
+                // SAFETY: `[start, start + len)` lies inside the chunk's host mapping.
+                unsafe {
+                    crate::copied::fuchsia_cache_clean(mapped.as_ptr().add(start), len);
+                }
+                chunk.dirty_start = u64::MAX;
+                chunk.dirty_end = 0;
+            }
+        }
+        if let Some(lent) = &self.lent {
+            lock(lent).flush_fuchsia_cache();
+        }
     }
 
     /// Every chunk, taken out: no command reads the arena any more, and the chunks go as the
@@ -240,6 +268,8 @@ impl Uploads {
                 let chunk = Chunk {
                     buffer,
                     used: 0,
+                    dirty_start: u64::MAX,
+                    dirty_end: 0,
                     zero_unwritten: new_bytes == NewBytes::Zero,
                 };
                 let offset = aligned(&chunk, 0).ok_or(Error::OutOfMemory(MemoryKind::Device))?;
@@ -270,15 +300,19 @@ impl Uploads {
         // scratch of tens of MiB, whose head alone is uploaded and whose rest the GPU writes,
         // would pay a memset its creation never paid (`fresh_pages.rs`).
         let tail = len - bytes.len() as u64;
-        if clear && tail > 0 && !chunk.zero_unwritten {
+        let wrote_end = if clear && tail > 0 && !chunk.zero_unwritten {
             let at = offset + bytes.len() as u64;
             // SAFETY: `[at, at + tail)` is the rest of the region, inside the chunk's mapping as
             // above, and no region overlaps it.
             unsafe { std::ptr::write_bytes(mapped.as_ptr().add(at as usize), 0, tail as usize) };
             device.shared().counts.new_buffer_cleared(tail);
-        }
-        unsafe {
-            crate::copied::fuchsia_cache_clean(mapped.as_ptr().add(offset as usize), len as usize);
+            end
+        } else {
+            offset + bytes.len() as u64
+        };
+        if wrote_end > offset {
+            chunk.dirty_start = chunk.dirty_start.min(offset);
+            chunk.dirty_end = chunk.dirty_end.max(wrote_end);
         }
         chunk.used = end;
         Ok(Upload {

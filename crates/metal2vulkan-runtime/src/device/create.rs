@@ -2102,11 +2102,17 @@ pub(super) fn create_on(
     // The runtime's own need, outside the vocabulary: the device's pipelines are cached in the
     // shader cache's records alone, the driver's internal cache off where it allows; else the
     // device says once that the driver keeps it.
+    // On Fuchsia/gfxstream keep the host GPU driver's native disk shader cache enabled (e.g.
+    // NVIDIA Tegra Orin) rather than forcing every pipeline to round-trip cache blobs over virtio.
+    #[cfg(not(target_os = "fuchsia"))]
     let cache_kept = driver_cache_kept(api, &set, &listed, || {
         // SAFETY: `physical` was enumerated from the instance, made at Vulkan 1.2, and lists the
         // extension.
         unsafe { internal_cache_control(instance, physical) }
     });
+    #[cfg(target_os = "fuchsia")]
+    let cache_kept: Option<&'static str> =
+        Some("kept enabled on Fuchsia so the host GPU driver retains its native disk cache");
     if cache_kept.is_none() {
         // SAFETY: as above.
         let binaries = unsafe { pipeline_binaries_supported(instance, physical) };

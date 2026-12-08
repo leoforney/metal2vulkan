@@ -1093,6 +1093,8 @@ impl CommandBufferShared {
             .sum();
         let t_sub2 = std::time::Instant::now();
         crate::stage_trace::mark(Arc::as_ptr(self) as usize, crate::stage_trace::Stage::SubmitStep, 2);
+        // Flush all batched CPU writes in the upload arena once before GPU submission.
+        state.uploads.flush_fuchsia_cache();
         // From here its heap set versions may be pending: nothing writes them any more, and its
         // first batch takes the ticket a texture that goes from now on waits for
         // (`heap_sets.rs`). One committed and not yet submitted holds no gone texture.

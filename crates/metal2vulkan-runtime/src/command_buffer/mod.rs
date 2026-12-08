@@ -2583,6 +2583,7 @@ impl CommandBuffer {
             None => state.kept.take(),
         };
         if let (None, Some((context, handed))) = (context, lent) {
+            lock(&context.uploads).flush_fuchsia_cache();
             let ended = context.handed_out().saturating_sub(handed) as u64;
             self.0.raws_ended.fetch_sub(ended, Ordering::Relaxed);
         }

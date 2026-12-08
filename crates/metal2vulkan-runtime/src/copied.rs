@@ -580,11 +580,12 @@ impl CopiedBuffers {
         let call_n = COPY_IN_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
         if call_n == 1 || call_n % 100 == 0 {
             eprintln!(
-                "[PERF-COPIED] copy_in #{}: {:.2}ms | checked={} ({:.2} MiB) unused={} moved={}B all={}",
+                "[PERF-COPIED] copy_in #{}: {:.2}ms | checked={} ({:.2} MiB) skipped={:.2}MiB unused={} moved={}B all={}",
                 call_n,
                 (elapsed_us as f64) / 1000.0,
                 checked_entries,
                 (checked_bytes as f64) / (1024.0 * 1024.0),
+                (skipped as f64) / (1024.0 * 1024.0),
                 unused,
                 moved,
                 used.all,
@@ -837,10 +838,11 @@ struct SyncSliceTask {
     snap_addr: usize,
     len: usize,
     keep_to: bool,
+    note_blocks: bool,
 }
 
 struct SyncWorkerSlot {
-    state: Mutex<(Option<SyncSliceTask>, u64, bool)>,
+    state: Mutex<(Option<SyncSliceTask>, u64, Vec<Range<u64>>, bool)>,
     wake_worker: std::sync::Condvar,
     wake_caller: std::sync::Condvar,
 }
@@ -855,7 +857,7 @@ fn parallel_sync_pool() -> &'static ParallelSyncPool {
     POOL.get_or_init(|| {
         let make_slot = || {
             let slot = Arc::new(SyncWorkerSlot {
-                state: Mutex::new((None, 0, false)),
+                state: Mutex::new((None, 0, Vec::new(), false)),
                 wake_worker: std::sync::Condvar::new(),
                 wake_caller: std::sync::Condvar::new(),
             });
@@ -876,21 +878,32 @@ fn parallel_sync_pool() -> &'static ParallelSyncPool {
                         }
                         guard.0.take().unwrap()
                     };
+                    let mut slice_blocks: Vec<Range<u64>> = Vec::new();
                     // SAFETY: Caller holds `snapshot` borrow and mapped `from`/`to` slices
-                    // disjoint from every other slice until `guard.2 = true` wakes it.
+                    // disjoint from every other slice until `guard.3 = true` wakes it.
                     let written = unsafe {
                         let from = NonNull::new_unchecked(task.from_addr as *mut u8);
                         let to = NonNull::new_unchecked(task.to_addr as *mut u8);
                         let snap =
                             std::slice::from_raw_parts_mut(task.snap_addr as *mut u8, task.len);
-                        sync_blocks(from, to, snap, task.keep_to, |_| {})
+                        if task.note_blocks {
+                            sync_blocks(from, to, snap, task.keep_to, |block| {
+                                match slice_blocks.last_mut() {
+                                    Some(last) if last.end == block.start => last.end = block.end,
+                                    _ => slice_blocks.push(block),
+                                }
+                            })
+                        } else {
+                            sync_blocks(from, to, snap, task.keep_to, |_| {})
+                        }
                     };
                     let mut guard = worker_slot
                         .state
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     guard.1 = written;
-                    guard.2 = true;
+                    guard.2 = slice_blocks;
+                    guard.3 = true;
                     worker_slot.wake_caller.notify_one();
                 });
             slot
@@ -902,17 +915,16 @@ fn parallel_sync_pool() -> &'static ParallelSyncPool {
     })
 }
 
-/// # Safety
-///
-/// `from` and `to` are `snapshot.len()` bytes of mapped memory each.
-pub(crate) unsafe fn sync(
+unsafe fn sync_parallel_inner(
     from: NonNull<u8>,
     to: NonNull<u8>,
     snapshot: &mut [u8],
     keep_to: bool,
+    mut blocks: Option<&mut Vec<Range<u64>>>,
 ) -> u64 {
     const PARALLEL_THRESHOLD: usize = 256 * 1024;
     let total = snapshot.len();
+    let note_blocks = blocks.is_some();
     if total >= PARALLEL_THRESHOLD {
         let pool = parallel_sync_pool();
         if let Ok(_gate) = pool.dispatch_gate.try_lock() {
@@ -925,24 +937,28 @@ pub(crate) unsafe fn sync(
                 let base_snap = snapshot.as_mut_ptr() as usize;
 
                 let mut launched = 0usize;
+                let mut starts = [0usize; 3];
                 for i in 0..3 {
                     let start = (i + 1) * bytes_per_way;
                     if start >= total {
                         break;
                     }
+                    starts[i] = start;
                     let len = (total - start).min(bytes_per_way);
                     let mut guard = pool.workers[i]
                         .state
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     guard.1 = 0;
-                    guard.2 = false;
+                    guard.2.clear();
+                    guard.3 = false;
                     guard.0 = Some(SyncSliceTask {
                         from_addr: base_from + start,
                         to_addr: base_to + start,
                         snap_addr: base_snap + start,
                         len,
                         keep_to,
+                        note_blocks,
                     });
                     pool.workers[i].wake_worker.notify_one();
                     launched = i + 1;
@@ -952,7 +968,15 @@ pub(crate) unsafe fn sync(
                 // SAFETY: `[0..own_len)` is disjoint from worker slices `[bytes_per_way..)`.
                 let mut written = unsafe {
                     let own_snap = std::slice::from_raw_parts_mut(base_snap as *mut u8, own_len);
-                    sync_blocks(from, to, own_snap, keep_to, |_| {})
+                    match &mut blocks {
+                        Some(out) => sync_blocks(from, to, own_snap, keep_to, |block| {
+                            match out.last_mut() {
+                                Some(last) if last.end == block.start => last.end = block.end,
+                                _ => out.push(block),
+                            }
+                        }),
+                        None => sync_blocks(from, to, own_snap, keep_to, |_| {}),
+                    }
                 };
 
                 for i in 0..launched {
@@ -960,20 +984,51 @@ pub(crate) unsafe fn sync(
                         .state
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    while !guard.2 {
+                    while !guard.3 {
                         guard = pool.workers[i]
                             .wake_caller
                             .wait(guard)
                             .unwrap_or_else(|e| e.into_inner());
                     }
                     written += guard.1;
+                    if let Some(out) = &mut blocks {
+                        let base_off = starts[i] as u64;
+                        for block in guard.2.drain(..) {
+                            let shifted = (block.start + base_off)..(block.end + base_off);
+                            match out.last_mut() {
+                                Some(last) if last.end == shifted.start => last.end = shifted.end,
+                                _ => out.push(shifted),
+                            }
+                        }
+                    }
                 }
                 return written;
             }
         }
     }
     // SAFETY: the caller's.
-    unsafe { sync_blocks(from, to, snapshot, keep_to, |_| {}) }
+    match blocks {
+        Some(out) => unsafe {
+            sync_blocks(from, to, snapshot, keep_to, |block| match out.last_mut() {
+                Some(last) if last.end == block.start => last.end = block.end,
+                _ => out.push(block),
+            })
+        },
+        None => unsafe { sync_blocks(from, to, snapshot, keep_to, |_| {}) },
+    }
+}
+
+/// # Safety
+///
+/// `from` and `to` are `snapshot.len()` bytes of mapped memory each.
+pub(crate) unsafe fn sync(
+    from: NonNull<u8>,
+    to: NonNull<u8>,
+    snapshot: &mut [u8],
+    keep_to: bool,
+) -> u64 {
+    // SAFETY: the caller's.
+    unsafe { sync_parallel_inner(from, to, snapshot, keep_to, None) }
 }
 
 /// [`sync`], noting in `blocks` the bytes of each block it wrote a byte of, adjacent blocks
@@ -989,12 +1044,8 @@ pub(crate) unsafe fn sync_noting(
     keep_to: bool,
     blocks: &mut Vec<Range<u64>>,
 ) -> u64 {
-    let note = |block: Range<u64>| match blocks.last_mut() {
-        Some(last) if last.end == block.start => last.end = block.end,
-        _ => blocks.push(block),
-    };
     // SAFETY: the caller's.
-    unsafe { sync_blocks(from, to, snapshot, keep_to, note) }
+    unsafe { sync_parallel_inner(from, to, snapshot, keep_to, Some(blocks)) }
 }
 
 #[inline]
@@ -1030,48 +1081,207 @@ pub(crate) unsafe fn fuchsia_cache_clean_invalidate(ptr: *const u8, len: usize) 
 }
 
 #[inline]
-unsafe fn block_matches_volatile(src: *const u8, was: &[u8]) -> bool {
+unsafe fn block_matches(src: *const u8, was: &[u8]) -> bool {
     let span = was.len();
+    let dst = was.as_ptr();
     let mut off = 0usize;
-    if (src as usize) & 7 == 0 {
-        while off + 32 <= span {
-            // SAFETY: `src + off` is 8-byte aligned and within `span` mapped bytes.
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{veorq_u8, vld1q_u8, vmaxvq_u32, vorrq_u8, vreinterpretq_u32_u8};
+        while off + 64 <= span {
+            // SAFETY: `src + off` and `dst + off` each have at least 64 readable bytes.
             unsafe {
-                let a0 = std::ptr::read_volatile(src.add(off).cast::<u64>());
-                let b0 = std::ptr::read_unaligned(was.as_ptr().add(off).cast::<u64>());
-                let a1 = std::ptr::read_volatile(src.add(off + 8).cast::<u64>());
-                let b1 = std::ptr::read_unaligned(was.as_ptr().add(off + 8).cast::<u64>());
-                let a2 = std::ptr::read_volatile(src.add(off + 16).cast::<u64>());
-                let b2 = std::ptr::read_unaligned(was.as_ptr().add(off + 16).cast::<u64>());
-                let a3 = std::ptr::read_volatile(src.add(off + 24).cast::<u64>());
-                let b3 = std::ptr::read_unaligned(was.as_ptr().add(off + 24).cast::<u64>());
-                if ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3)) != 0 {
+                let d0 = veorq_u8(vld1q_u8(src.add(off)), vld1q_u8(dst.add(off)));
+                let d1 = veorq_u8(vld1q_u8(src.add(off + 16)), vld1q_u8(dst.add(off + 16)));
+                let d2 = veorq_u8(vld1q_u8(src.add(off + 32)), vld1q_u8(dst.add(off + 32)));
+                let d3 = veorq_u8(vld1q_u8(src.add(off + 48)), vld1q_u8(dst.add(off + 48)));
+                let diff = vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3));
+                if vmaxvq_u32(vreinterpretq_u32_u8(diff)) != 0 {
                     return false;
                 }
             }
-            off += 32;
+            off += 64;
         }
-        while off + 8 <= span {
-            // SAFETY: `src + off` is 8-byte aligned and within `span` mapped bytes.
+        while off + 16 <= span {
+            // SAFETY: `src + off` and `dst + off` each have at least 16 readable bytes.
             unsafe {
-                let a = std::ptr::read_volatile(src.add(off).cast::<u64>());
-                let b = std::ptr::read_unaligned(was.as_ptr().add(off).cast::<u64>());
-                if a != b {
+                let diff = veorq_u8(vld1q_u8(src.add(off)), vld1q_u8(dst.add(off)));
+                if vmaxvq_u32(vreinterpretq_u32_u8(diff)) != 0 {
                     return false;
                 }
             }
-            off += 8;
+            off += 16;
         }
+    }
+    while off + 32 <= span {
+        // SAFETY: `src + off` and `dst + off` each have at least 32 readable bytes.
+        unsafe {
+            let a0 = std::ptr::read_unaligned(src.add(off).cast::<u64>());
+            let b0 = std::ptr::read_unaligned(dst.add(off).cast::<u64>());
+            let a1 = std::ptr::read_unaligned(src.add(off + 8).cast::<u64>());
+            let b1 = std::ptr::read_unaligned(dst.add(off + 8).cast::<u64>());
+            let a2 = std::ptr::read_unaligned(src.add(off + 16).cast::<u64>());
+            let b2 = std::ptr::read_unaligned(dst.add(off + 16).cast::<u64>());
+            let a3 = std::ptr::read_unaligned(src.add(off + 24).cast::<u64>());
+            let b3 = std::ptr::read_unaligned(dst.add(off + 24).cast::<u64>());
+            if ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3)) != 0 {
+                return false;
+            }
+        }
+        off += 32;
+    }
+    while off + 8 <= span {
+        // SAFETY: `src + off` and `dst + off` each have at least 8 readable bytes.
+        unsafe {
+            let a = std::ptr::read_unaligned(src.add(off).cast::<u64>());
+            let b = std::ptr::read_unaligned(dst.add(off).cast::<u64>());
+            if a != b {
+                return false;
+            }
+        }
+        off += 8;
     }
     while off < span {
         // SAFETY: `src + off` is within `span` mapped bytes.
-        let byte = unsafe { std::ptr::read_volatile(src.add(off)) };
-        if byte != was[off] {
+        if unsafe { *src.add(off) } != was[off] {
             return false;
         }
         off += 1;
     }
     true
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn merge_block_neon_unchanged_to(
+    from: *const u8,
+    to: *mut u8,
+    was: &mut [u8],
+    keep_to: bool,
+) -> u64 {
+    use std::arch::aarch64::{
+        vaddq_u8, vaddvq_u8, vceqq_u32, vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u32, vorrq_u32,
+        vreinterpretq_u32_u8, vst1q_u8,
+    };
+
+    let span = was.len();
+    let was_ptr = was.as_mut_ptr();
+    let ones = unsafe { vdupq_n_u8(1) };
+    let mut written = 0u64;
+    let mut off = 0usize;
+
+    while off + 64 <= span {
+        // SAFETY: `from + off`, `to + off`, and `was_ptr + off` each cover at least 64 mapped bytes.
+        unsafe {
+            let f0 = vld1q_u8(from.add(off));
+            let f1 = vld1q_u8(from.add(off + 16));
+            let f2 = vld1q_u8(from.add(off + 32));
+            let f3 = vld1q_u8(from.add(off + 48));
+
+            let w0 = vld1q_u8(was_ptr.add(off));
+            let w1 = vld1q_u8(was_ptr.add(off + 16));
+            let w2 = vld1q_u8(was_ptr.add(off + 32));
+            let w3 = vld1q_u8(was_ptr.add(off + 48));
+
+            // `vceqq_u8` yields 0xFF where equal and 0x00 where different; adding 1 yields
+            // 0 where equal and 1 where different, so `vaddvq_u8` returns the exact byte count.
+            let c0 = vaddq_u8(vceqq_u8(f0, w0), ones);
+            let c1 = vaddq_u8(vceqq_u8(f1, w1), ones);
+            let c2 = vaddq_u8(vceqq_u8(f2, w2), ones);
+            let c3 = vaddq_u8(vceqq_u8(f3, w3), ones);
+            let sum = vaddq_u8(vaddq_u8(c0, c1), vaddq_u8(c2, c3));
+            let changed = vaddvq_u8(sum) as u64;
+            if changed == 0 {
+                off += 64;
+                continue;
+            }
+
+            if !keep_to {
+                // `copy_in`: `to` is exclusively owned `VkDeviceMemory`; bulk store all 64 bytes.
+                vst1q_u8(to.add(off), f0);
+                vst1q_u8(to.add(off + 16), f1);
+                vst1q_u8(to.add(off + 32), f2);
+                vst1q_u8(to.add(off + 48), f3);
+                vst1q_u8(was_ptr.add(off), f0);
+                vst1q_u8(was_ptr.add(off + 16), f1);
+                vst1q_u8(was_ptr.add(off + 32), f2);
+                vst1q_u8(was_ptr.add(off + 48), f3);
+                written += changed;
+            } else {
+                // `merge_back` on an unmodified page (`to == was`): when every 32-bit word (pixel)
+                // in the cache line changed (including opaque BGRA8 where alpha stays 0xFF), store
+                // all 64 bytes directly via NEON without writing any untouched pixel/word.
+                let e0 = vceqq_u32(vreinterpretq_u32_u8(f0), vreinterpretq_u32_u8(w0));
+                let e1 = vceqq_u32(vreinterpretq_u32_u8(f1), vreinterpretq_u32_u8(w1));
+                let e2 = vceqq_u32(vreinterpretq_u32_u8(f2), vreinterpretq_u32_u8(w2));
+                let e3 = vceqq_u32(vreinterpretq_u32_u8(f3), vreinterpretq_u32_u8(w3));
+                let any_eq32 = vorrq_u32(vorrq_u32(e0, e1), vorrq_u32(e2, e3));
+                if vmaxvq_u32(any_eq32) == 0 {
+                    vst1q_u8(to.add(off), f0);
+                    vst1q_u8(to.add(off + 16), f1);
+                    vst1q_u8(to.add(off + 32), f2);
+                    vst1q_u8(to.add(off + 48), f3);
+                    vst1q_u8(was_ptr.add(off), f0);
+                    vst1q_u8(was_ptr.add(off + 16), f1);
+                    vst1q_u8(was_ptr.add(off + 32), f2);
+                    vst1q_u8(was_ptr.add(off + 48), f3);
+                    written += changed;
+                } else {
+                    // Partial cache line: handle each 16-byte lane individually, falling back to
+                    // exact byte stores only for lanes that contain untouched 32-bit words.
+                    let lanes = [
+                        (f0, c0, e0, off),
+                        (f1, c1, e1, off + 16),
+                        (f2, c2, e2, off + 32),
+                        (f3, c3, e3, off + 48),
+                    ];
+                    for (fi, ci, ei, lane_off) in lanes {
+                        let lane_changed = vaddvq_u8(ci) as u64;
+                        if lane_changed == 0 {
+                            continue;
+                        }
+                        if vmaxvq_u32(ei) == 0 {
+                            vst1q_u8(to.add(lane_off), fi);
+                            vst1q_u8(was_ptr.add(lane_off), fi);
+                            written += lane_changed;
+                        } else {
+                            let mut tmp = [0u8; 16];
+                            vst1q_u8(tmp.as_mut_ptr(), fi);
+                            for k in 0..16 {
+                                let w = *was_ptr.add(lane_off + k);
+                                if tmp[k] != w {
+                                    to.add(lane_off + k).write_volatile(tmp[k]);
+                                    *was_ptr.add(lane_off + k) = tmp[k];
+                                    written += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        off += 64;
+    }
+
+    while off < span {
+        // SAFETY: `off < span` is within `from`, `to`, and `was`.
+        unsafe {
+            let f = *from.add(off);
+            let w = *was_ptr.add(off);
+            if f != w {
+                if !keep_to {
+                    *to.add(off) = f;
+                } else {
+                    to.add(off).write_volatile(f);
+                }
+                *was_ptr.add(off) = f;
+                written += 1;
+            }
+        }
+        off += 1;
+    }
+
+    written
 }
 
 /// [`sync`], telling `wrote` the bytes of each block it wrote a byte of.
@@ -1087,38 +1297,73 @@ unsafe fn sync_blocks(
     mut wrote: impl FnMut(Range<u64>),
 ) -> u64 {
     let (from, to) = (from.as_ptr(), to.as_ptr());
+    if keep_to && !snapshot.is_empty() {
+        // `merge_back`: `from` is GPU-written `VkDeviceMemory`; invalidate stale CPU cache lines
+        // once for the whole slice instead of issuing a `dsb sy` barrier per 4 KiB page.
+        unsafe { fuchsia_cache_clean_invalidate(from, snapshot.len()) };
+    }
     let mut written = 0u64;
     let mut block = [0u8; SYNC_BLOCK];
+    let mut dirty_run: Option<(usize, usize)> = None;
     let mut at = 0;
     while at < snapshot.len() {
         let span = (snapshot.len() - at).min(SYNC_BLOCK);
         let was = &mut snapshot[at..at + span];
-        if keep_to {
-            // `merge_back`: `from` is GPU-written `VkDeviceMemory`; invalidate stale CPU cache lines.
-            unsafe { fuchsia_cache_clean_invalidate(from.add(at), span) };
-        }
-        // Fast path: check directly without copying 4 KiB onto the stack when unchanged.
+        // Fast path: SIMD compare directly without copying 4 KiB onto the stack when unchanged.
         // SAFETY: `span` bytes at `from.add(at)` are mapped readable.
-        if unsafe { block_matches_volatile(from.add(at), was) } {
+        if unsafe { block_matches(from.add(at), was) } {
+            if !keep_to {
+                if let Some((ds, de)) = dirty_run.take() {
+                    unsafe { fuchsia_cache_clean(to.add(ds), de - ds) };
+                }
+            }
             at += span;
             continue;
         }
-        let now = &mut block[..span];
-        // SAFETY: `span` bytes at `at` lie in `from` (the caller's); `block` is this call's own.
-        unsafe { std::ptr::copy_nonoverlapping(from.add(at), now.as_mut_ptr(), span) };
-        if now != was {
+        #[cfg(target_arch = "aarch64")]
+        let merged = if !keep_to || unsafe { block_matches(to.add(at), was) } {
+            // SAFETY: `span` bytes at `from.add(at)` and `to.add(at)` are mapped; when `keep_to`
+            // is true, `to` matches `was` across this block so NEON can merge in a single pass.
+            unsafe { merge_block_neon_unchanged_to(from.add(at), to.add(at), was, keep_to) }
+        } else {
+            let now = &mut block[..span];
+            // SAFETY: `span` bytes at `at` lie in `from` (the caller's); `block` is this call's own.
+            unsafe { std::ptr::copy_nonoverlapping(from.add(at), now.as_mut_ptr(), span) };
             // SAFETY: `span` bytes at `at` lie in `to` (the caller's).
-            let merged = unsafe { merge_block(now, to.add(at), was, keep_to) };
-            if merged > 0 {
-                if !keep_to {
-                    // `copy_in`: `to` is GPU-read `VkDeviceMemory`; clean dirty CPU cache lines to PoC.
-                    unsafe { fuchsia_cache_clean(to.add(at), span) };
+            unsafe { merge_block(now, to.add(at), was, keep_to) }
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let merged = {
+            let now = &mut block[..span];
+            // SAFETY: `span` bytes at `at` lie in `from` (the caller's); `block` is this call's own.
+            unsafe { std::ptr::copy_nonoverlapping(from.add(at), now.as_mut_ptr(), span) };
+            // SAFETY: `span` bytes at `at` lie in `to` (the caller's).
+            unsafe { merge_block(now, to.add(at), was, keep_to) }
+        };
+        if merged > 0 {
+            if !keep_to {
+                match &mut dirty_run {
+                    Some((_, de)) if *de == at => *de = at + span,
+                    Some((ds, de)) => {
+                        unsafe { fuchsia_cache_clean(to.add(*ds), *de - *ds) };
+                        dirty_run = Some((at, at + span));
+                    }
+                    None => dirty_run = Some((at, at + span)),
                 }
-                wrote(at as u64..(at + span) as u64);
             }
-            written += merged;
+            wrote(at as u64..(at + span) as u64);
+        } else if !keep_to {
+            if let Some((ds, de)) = dirty_run.take() {
+                unsafe { fuchsia_cache_clean(to.add(ds), de - ds) };
+            }
         }
+        written += merged;
         at += span;
+    }
+    if !keep_to {
+        if let Some((ds, de)) = dirty_run.take() {
+            unsafe { fuchsia_cache_clean(to.add(ds), de - ds) };
+        }
     }
     written
 }
@@ -1148,7 +1393,14 @@ unsafe fn merge_block(now: &[u8], to: *mut u8, was: &mut [u8], keep_to: bool) ->
             // the loop below writes, in one store.
             let every = now.iter().zip(was.iter()).all(|(now, was)| now != was);
             if let (Ok(word), true) = (<[u8; 8]>::try_from(now), every) {
-                if !keep_to || there[..] == was[..] {
+                if !keep_to {
+                    // SAFETY: `to + at` is 8 writable bytes of `VkDeviceMemory` flushed before submit.
+                    unsafe { to.add(at).cast::<[u8; 8]>().write_unaligned(word) };
+                    written += 8;
+                    was.copy_from_slice(now);
+                    at += span;
+                    continue;
+                } else if there[..] == was[..] {
                     // SAFETY: as above; `[u8; 8]` is aligned to 1.
                     unsafe { to.add(at).cast::<[u8; 8]>().write_volatile(word) };
                     written += 8;
@@ -1161,7 +1413,11 @@ unsafe fn merge_block(now: &[u8], to: *mut u8, was: &mut [u8], keep_to: bool) ->
                 if now[byte] == was[byte] {
                     continue;
                 }
-                if !keep_to || there[byte] == was[byte] {
+                if !keep_to {
+                    // SAFETY: as above.
+                    unsafe { *to.add(at + byte) = now[byte] };
+                    written += 1;
+                } else if there[byte] == was[byte] {
                     // SAFETY: as above.
                     unsafe { to.add(at + byte).write_volatile(now[byte]) };
                     written += 1;
@@ -1186,25 +1442,45 @@ unsafe fn merge_block(now: &[u8], to: *mut u8, was: &mut [u8], keep_to: bool) ->
 /// `copy` is `snapshot.len()` bytes of mapped memory.
 pub(crate) unsafe fn restore(copy: NonNull<u8>, snapshot: &[u8]) -> u64 {
     let copy = copy.as_ptr();
+    if !snapshot.is_empty() {
+        unsafe { fuchsia_cache_clean_invalidate(copy, snapshot.len()) };
+    }
     let mut written = 0u64;
     let mut block = [0u8; SYNC_BLOCK];
+    let mut dirty_run: Option<(usize, usize)> = None;
     let mut at = 0;
     while at < snapshot.len() {
         let span = (snapshot.len() - at).min(SYNC_BLOCK);
-        unsafe { fuchsia_cache_clean_invalidate(copy.add(at), span) };
+        let agreed = &snapshot[at..at + span];
+        if unsafe { block_matches(copy.add(at), agreed) } {
+            if let Some((ds, de)) = dirty_run.take() {
+                unsafe { fuchsia_cache_clean(copy.add(ds), de - ds) };
+            }
+            at += span;
+            continue;
+        }
         let now = &mut block[..span];
         // SAFETY: `span` bytes at `at` lie in `copy` (the caller's); `block` is this call's own.
         unsafe { std::ptr::copy_nonoverlapping(copy.add(at), now.as_mut_ptr(), span) };
-        let agreed = &snapshot[at..at + span];
-        if now != agreed {
-            // SAFETY: as above.
-            let w = unsafe { merge_block(agreed, copy.add(at), now, false) };
-            if w > 0 {
-                unsafe { fuchsia_cache_clean(copy.add(at), span) };
+        // SAFETY: as above.
+        let w = unsafe { merge_block(agreed, copy.add(at), now, false) };
+        if w > 0 {
+            match &mut dirty_run {
+                Some((_, de)) if *de == at => *de = at + span,
+                Some((ds, de)) => {
+                    unsafe { fuchsia_cache_clean(copy.add(*ds), *de - *ds) };
+                    dirty_run = Some((at, at + span));
+                }
+                None => dirty_run = Some((at, at + span)),
             }
-            written += w;
+        } else if let Some((ds, de)) = dirty_run.take() {
+            unsafe { fuchsia_cache_clean(copy.add(ds), de - ds) };
         }
+        written += w;
         at += span;
+    }
+    if let Some((ds, de)) = dirty_run.take() {
+        unsafe { fuchsia_cache_clean(copy.add(ds), de - ds) };
     }
     written
 }

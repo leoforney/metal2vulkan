@@ -4893,29 +4893,6 @@ fn place(
         }
         // The type's kept empty blocks go, and the frees posted complete, before a block of it
         // fails to be made.
-        #[cfg(target_os = "fuchsia")]
-        {
-            let line = format!(
-                "[VKPLACE] caller={}:{} holds={:?} class={:?} dedicated={} req_size={} block_size={} mem_type={}\n",
-                place_caller.file(),
-                place_caller.line(),
-                holds,
-                class,
-                dedicated,
-                size,
-                block_size,
-                type_index,
-            );
-            eprint!("{line}");
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("/tmp/perf_trace.log")
-            {
-                use std::io::Write;
-                let _ = f.write_all(line.as_bytes());
-            }
-        }
         let make = || maker.make(device, pool, block_size, addressed);
         let made = match make() {
             Err(Error::OutOfMemory(_)) if make_room(memory, device, type_index) => make(),

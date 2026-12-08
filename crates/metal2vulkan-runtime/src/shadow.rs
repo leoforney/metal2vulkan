@@ -1499,6 +1499,13 @@ impl ShadowCopy {
         };
         let buffer = buffer.upgrade()?;
         let pages = buffer.host_pages()?;
+        // A copied host buffer's shadow writes into the GPU `VkBuffer` copy rather than host
+        // pages (`CopiedBuffers::merge_back` reports actual changed blocks to `pages.dirty()`).
+        // Gating the shadow against the same `DirtySource` would stamp the whole surface under
+        // the shadow's writer on every copy-back, defeating `CopiedBuffers::copy_in` skipping.
+        if pages.copied() {
+            return None;
+        }
         let source = pages.dirty()?;
         let contents = buffer.contents()?.as_ptr() as u64;
         let (raw, at) = buffer.attached_at(0)?;

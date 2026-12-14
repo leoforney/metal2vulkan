@@ -217,7 +217,7 @@ pub(super) fn kept_budget(sizes: &[u64], heap: usize, unified: bool) -> u64 {
 /// How long a kept empty block stays empty before it is freed, but its pool's last pooled one
 /// ([`Pool::stale`]): a frame's dip comes back well within it, and a guest's next video clip
 /// started 1 s after the last one ended.
-pub(super) const KEPT_EMPTY_FOR: Duration = Duration::from_secs(10);
+pub(super) const KEPT_EMPTY_FOR: Duration = Duration::from_secs(120);
 
 /// How often the device's creation calls look for kept empty blocks past [`KEPT_EMPTY_FOR`] in
 /// every pool ([`Memory::sweep_stale`]), beside each release's look in its own pool: a kept block

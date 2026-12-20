@@ -886,6 +886,16 @@ impl Event {
     pub fn label(&self) -> Option<String> {
         lock(&self.0.serving().label).clone()
     }
+
+    /// Current signaled counter value (used for live seat fork snapshotting).
+    pub fn signaled_value(&self) -> u64 {
+        self.0.serving().value()
+    }
+
+    /// Raises the event's timeline floor to `value` (used when restoring a forked seat).
+    pub fn set_signaled_value(&self, value: u64) {
+        self.0.set(value);
+    }
 }
 
 impl std::fmt::Debug for SharedEvent {
